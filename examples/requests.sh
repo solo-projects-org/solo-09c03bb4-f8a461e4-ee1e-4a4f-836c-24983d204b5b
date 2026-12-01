@@ -68,4 +68,25 @@ req PATCH "/images/$USED" '{"readable": false}'
 req PATCH "/images/$OLD" '{"readable": false}'
 req POST "/grids/$GRID/reconstructions" "{\"old_image_id\": $OLD, \"bad_exposures\": [\"E2\"]}"
 
+# ---------------------------------------------------------------- 派生图存储
+say "11. 新网格:登记基准叠加图 + 两张派生图(附 base_image_id,仍交完整权重表)"
+GRID2="derived-$(date +%s)"
+req POST /grids "{\"name\": \"$GRID2\"}"
+GRID2_ID=$(echo "$RESP" | jq -r .id)
+req POST "/grids/$GRID2_ID/exposures" '{"labels": ["E1", "E2", "E3"]}'
+req POST "/grids/$GRID2_ID/images" '{"name": "base", "kind": "stack", "weights": {"E1": 1, "E2": 1, "E3": 1}}'
+BASE_IMG=$(echo "$RESP" | jq -r .id)
+# 派生图 A:相对基准省去 E2(完整表中省去的曝光即删除),库中只存这 1 项差异
+req POST "/grids/$GRID2_ID/images" "{\"name\": \"derived-a\", \"kind\": \"stack\", \"base_image_id\": $BASE_IMG, \"weights\": {\"E1\": 1, \"E3\": 1}}"
+DERIVED=$(echo "$RESP" | jq -r .id)
+# 派生图 B:同一基准,E1 / E3 权重翻倍,1 项删除 + 2 项修改
+req POST "/grids/$GRID2_ID/images" "{\"name\": \"derived-b\", \"kind\": \"stack\", \"base_image_id\": $BASE_IMG, \"weights\": {\"E1\": 2, \"E3\": 2}}"
+
+say "12. 查派生图:回显完整精确权重,而非差异"
+req GET "/images/$DERIVED"
+
+say "13. 基准图下线后,可读的派生图照常参与试算(共用基准只读一遍)"
+req PATCH "/images/$BASE_IMG" '{"readable": false}'
+req POST "/grids/$GRID2_ID/reconstructions" "{\"old_image_id\": $BASE_IMG, \"bad_exposures\": [\"E2\"]}"
+
 say "试跑完成"

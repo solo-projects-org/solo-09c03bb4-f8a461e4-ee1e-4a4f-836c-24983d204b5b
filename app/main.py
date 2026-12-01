@@ -30,6 +30,7 @@ from .schemas import (
     ReconstructionRequest,
 )
 from .solver import solve_combination
+from .weights import WeightResolver, diff_weights
 
 
 @asynccontextmanager
@@ -59,29 +60,32 @@ def _get_image(conn: sqlite3.Connection, image_id: int) -> sqlite3.Row:
     return row
 
 
-def _image_out(conn: sqlite3.Connection, row: sqlite3.Row) -> ImageOut:
-    ws = conn.execute(
-        """
-        SELECT e.label AS label, w.weight AS weight
-        FROM image_weights w JOIN exposures e ON e.id = w.exposure_id
-        WHERE w.image_id = ? ORDER BY e.label
-        """,
-        (row["id"],),
-    ).fetchall()
+def _image_out(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    resolver: WeightResolver | None = None,
+) -> ImageOut:
+    resolver = resolver or WeightResolver(conn)
     return ImageOut(
         id=row["id"],
         grid_id=row["grid_id"],
         name=row["name"],
         kind=row["kind"],
         readable=bool(row["readable"]),
-        weights={w["label"]: w["weight"] for w in ws},
+        base_image_id=row["base_image_id"],
+        weights=resolver.label_weights(row),
     )
 
 
-def _plan_out(conn: sqlite3.Connection, plan_id: int) -> PlanOut:
+def _plan_out(
+    conn: sqlite3.Connection,
+    plan_id: int,
+    resolver: WeightResolver | None = None,
+) -> PlanOut:
     plan = conn.execute("SELECT * FROM plans WHERE id = ?", (plan_id,)).fetchone()
     if plan is None:
         raise HTTPException(404, detail={"error": "plan_not_found", "plan_id": plan_id})
+    resolver = resolver or WeightResolver(conn)
     old = conn.execute(
         "SELECT name FROM images WHERE id = ?", (plan["old_image_id"],)
     ).fetchone()
@@ -94,14 +98,7 @@ def _plan_out(conn: sqlite3.Connection, plan_id: int) -> PlanOut:
         (plan_id,),
     ).fetchall()
     bad_labels = {b["label"] for b in bad}
-    old_weights = conn.execute(
-        """
-        SELECT e.label AS label, w.weight AS weight
-        FROM image_weights w JOIN exposures e ON e.id = w.exposure_id
-        WHERE w.image_id = ? ORDER BY e.label
-        """,
-        (plan["old_image_id"],),
-    ).fetchall()
+    target_weights = resolver.label_weights(plan["old_image_id"])
     terms = conn.execute(
         """
         SELECT pt.image_id AS image_id, i.name AS name, pt.num AS num, pt.den AS den
@@ -118,7 +115,9 @@ def _plan_out(conn: sqlite3.Connection, plan_id: int) -> PlanOut:
         status=plan["status"],
         bad_exposures=sorted(bad_labels),
         target_weights={
-            w["label"]: w["weight"] for w in old_weights if w["label"] not in bad_labels
+            label: weight
+            for label, weight in target_weights.items()
+            if label not in bad_labels
         },
         terms=[
             PlanTermOut(
@@ -200,40 +199,105 @@ def list_exposures(grid_id: int) -> ExposuresOut:
 
 @app.post("/grids/{grid_id}/images", status_code=201, response_model=ImageOut)
 def register_image(grid_id: int, body: ImageCreate) -> ImageOut:
-    """登记原片 / 叠加图,weights 为 {曝光标签: 非零整数权重}。"""
+    """登记原片 / 叠加图,weights 为 {曝光标签: 非零整数权重}。
+
+    叠加图可附 base_image_id 指向同网格内直接登记的基准图:
+    此时 weights 仍是完整权重表,库中只保存与基准的差异(增删改)。
+    登记失败(未知曝光 / 重名 / 基准非法)时整体回滚,不留图或残余权重。
+    """
     with db_session() as conn:
         _get_grid(conn, grid_id)
-        labels = sorted(body.weights)
-        found: dict[str, int] = {}
-        if labels:
-            marks = ", ".join("?" for _ in labels)
-            rows = conn.execute(
-                f"SELECT id, label FROM exposures WHERE grid_id = ? AND label IN ({marks})",
-                (grid_id, *labels),
-            ).fetchall()
-            found = {r["label"]: r["id"] for r in rows}
-        missing = [label for label in labels if label not in found]
-        if missing:
-            raise HTTPException(
-                422, detail={"error": "unknown_exposures", "labels": missing}
-            )
+        base = _resolve_base(conn, grid_id, body)
+        found = _exposure_ids(conn, grid_id, sorted(body.weights))
+        base_weights: dict[int, int] | None = None
+        if base is not None:
+            base_weights = WeightResolver(conn).full_weights(base)
         try:
             cur = conn.execute(
-                "INSERT INTO images (grid_id, name, kind, readable) VALUES (?, ?, ?, ?)",
-                (grid_id, body.name, body.kind, int(body.readable)),
+                "INSERT INTO images (grid_id, name, kind, readable, base_image_id)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (
+                    grid_id,
+                    body.name,
+                    body.kind,
+                    int(body.readable),
+                    base["id"] if base is not None else None,
+                ),
             )
         except sqlite3.IntegrityError:
             raise HTTPException(
                 409, detail={"error": "image_exists", "name": body.name}
             )
         image_id = cur.lastrowid
-        for label, weight in body.weights.items():
-            conn.execute(
-                "INSERT INTO image_weights (image_id, exposure_id, weight)"
-                " VALUES (?, ?, ?)",
-                (image_id, found[label], weight),
+        if base_weights is not None:
+            diff = diff_weights(
+                base_weights, {found[label]: weight for label, weight in body.weights.items()}
             )
+            for exposure_id, weight in diff.items():
+                conn.execute(
+                    "INSERT INTO image_weight_diffs (image_id, exposure_id, weight)"
+                    " VALUES (?, ?, ?)",
+                    (image_id, exposure_id, weight),
+                )
+        else:
+            for label, weight in body.weights.items():
+                conn.execute(
+                    "INSERT INTO image_weights (image_id, exposure_id, weight)"
+                    " VALUES (?, ?, ?)",
+                    (image_id, found[label], weight),
+                )
         return _image_out(conn, _get_image(conn, image_id))
+
+
+def _resolve_base(
+    conn: sqlite3.Connection, grid_id: int, body: ImageCreate
+) -> sqlite3.Row | None:
+    """校验派生图的基准图引用:必须同网格、叠加图、且为直接登记(无基准)。"""
+    if body.base_image_id is None:
+        return None
+    base = conn.execute(
+        "SELECT * FROM images WHERE id = ?", (body.base_image_id,)
+    ).fetchone()
+    if base is None or base["grid_id"] != grid_id:
+        raise HTTPException(
+            422,
+            detail={
+                "error": "base_image_not_in_grid",
+                "base_image_id": body.base_image_id,
+                "grid_id": grid_id,
+            },
+        )
+    if body.kind != "stack" or base["kind"] != "stack":
+        raise HTTPException(
+            422,
+            detail={"error": "invalid_base_image", "base_image_id": base["id"]},
+        )
+    if base["base_image_id"] is not None:
+        raise HTTPException(
+            422,
+            detail={"error": "base_image_not_direct", "base_image_id": base["id"]},
+        )
+    return base
+
+
+def _exposure_ids(
+    conn: sqlite3.Connection, grid_id: int, labels: list[str]
+) -> dict[str, int]:
+    """把曝光标签解析为 exposure_id;有未登记标签时返回 422。"""
+    if not labels:
+        return {}
+    marks = ", ".join("?" for _ in labels)
+    rows = conn.execute(
+        f"SELECT id, label FROM exposures WHERE grid_id = ? AND label IN ({marks})",
+        (grid_id, *labels),
+    ).fetchall()
+    found = {r["label"]: r["id"] for r in rows}
+    missing = [label for label in labels if label not in found]
+    if missing:
+        raise HTTPException(
+            422, detail={"error": "unknown_exposures", "labels": missing}
+        )
+    return found
 
 
 @app.get("/grids/{grid_id}/images", response_model=ImagesOut)
@@ -243,8 +307,9 @@ def list_images(grid_id: int) -> ImagesOut:
         rows = conn.execute(
             "SELECT * FROM images WHERE grid_id = ? ORDER BY id", (grid_id,)
         ).fetchall()
+        resolver = WeightResolver(conn)
         return ImagesOut(
-            grid_id=grid_id, images=[_image_out(conn, r) for r in rows]
+            grid_id=grid_id, images=[_image_out(conn, r, resolver) for r in rows]
         )
 
 
@@ -295,34 +360,23 @@ def reconstruct(grid_id: int, body: ReconstructionRequest) -> PlanOut:
         bad_labels = list(dict.fromkeys(body.bad_exposures))
         bad_ids: set[int] = set()
         if bad_labels:
-            marks = ", ".join("?" for _ in bad_labels)
-            rows = conn.execute(
-                f"SELECT id, label FROM exposures WHERE grid_id = ? AND label IN ({marks})",
-                (grid_id, *bad_labels),
-            ).fetchall()
-            found = {r["label"]: r["id"] for r in rows}
-            missing = [label for label in bad_labels if label not in found]
-            if missing:
-                raise HTTPException(
-                    422, detail={"error": "unknown_exposures", "labels": missing}
-                )
+            found = _exposure_ids(conn, grid_id, bad_labels)
             bad_ids = set(found.values())
 
         exposures = conn.execute(
             "SELECT id FROM exposures WHERE grid_id = ? ORDER BY id", (grid_id,)
         ).fetchall()
         index = {r["id"]: i for i, r in enumerate(exposures)}
+        resolver = WeightResolver(conn)
 
         # 目标向量:旧图权重,坏曝光置零
         target = [0] * len(exposures)
-        for w in conn.execute(
-            "SELECT exposure_id, weight FROM image_weights WHERE image_id = ?",
-            (old["id"],),
-        ).fetchall():
-            if w["exposure_id"] not in bad_ids:
-                target[index[w["exposure_id"]]] = w["weight"]
+        for exposure_id, weight in resolver.full_weights(old).items():
+            if exposure_id not in bad_ids:
+                target[index[exposure_id]] = weight
 
-        # 候选图:本网格全部可读图
+        # 候选图:本网格全部可读图。同一基准的多张派生图共享解析结果,
+        # 基准权重在一次试算内只读取一遍。
         candidates = conn.execute(
             "SELECT * FROM images WHERE grid_id = ? AND readable = 1 ORDER BY id",
             (grid_id,),
@@ -330,11 +384,8 @@ def reconstruct(grid_id: int, body: ReconstructionRequest) -> PlanOut:
         columns: list[list[int]] = []
         for cand in candidates:
             col = [0] * len(exposures)
-            for w in conn.execute(
-                "SELECT exposure_id, weight FROM image_weights WHERE image_id = ?",
-                (cand["id"],),
-            ).fetchall():
-                col[index[w["exposure_id"]]] = w["weight"]
+            for exposure_id, weight in resolver.full_weights(cand).items():
+                col[index[exposure_id]] = weight
             columns.append(col)
 
         solution = solve_combination(columns, target)
@@ -378,7 +429,7 @@ def reconstruct(grid_id: int, body: ReconstructionRequest) -> PlanOut:
                 " VALUES (?, ?, ?, ?)",
                 (plan_id, cand["id"], coef.numerator, coef.denominator),
             )
-        return _plan_out(conn, plan_id)
+        return _plan_out(conn, plan_id, resolver)
 
 
 # -------------------------------------------------------------------- 方案

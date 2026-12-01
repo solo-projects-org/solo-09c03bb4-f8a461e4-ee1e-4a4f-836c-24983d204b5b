@@ -40,6 +40,8 @@ class ImageCreate(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     kind: Literal["original", "stack"]
     readable: bool = True
+    # 派生图可附同网格内直接登记的基准叠加图号;完整权重仍由 weights 给出。
+    base_image_id: int | None = None
     weights: dict[str, int] = Field(default_factory=dict)
 
     @field_validator("weights")
@@ -57,6 +59,7 @@ class ImageOut(BaseModel):
     name: str
     kind: str
     readable: bool
+    base_image_id: int | None = None
     weights: dict[str, int]
 
 
